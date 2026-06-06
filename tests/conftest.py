@@ -72,3 +72,28 @@ def pcb_vias_fixture(tmp_path: Path) -> Path:
     for name in ("minimal_vias.kicad_pcb", "minimal_vias.kicad_pro"):
         shutil.copy(FIXTURES_DIR / name, tmp_path / name)
     return tmp_path / "minimal_vias.kicad_pcb"
+
+
+@pytest.fixture
+def pcb_parity_fixture(tmp_path: Path) -> Path:
+    """Copy minimal_parity fixtures (a schematic + PCB where the R1 footprint's
+    ``Manufacturer`` differs from the symbol and ``MPN`` is missing on the
+    footprint) into tmp_path and return the PCB path.
+
+    The adjacent ``.kicad_sch`` is named ``minimal_parity.kicad_sch`` so KiCad
+    ``pcb drc --schematic-parity`` finds it by project basename.
+    """
+    for name in (
+        "minimal_parity.kicad_sch",
+        "minimal_parity.kicad_pcb",
+        "minimal_parity.kicad_pro",
+    ):
+        shutil.copy(FIXTURES_DIR / name, tmp_path / name)
+    return tmp_path / "minimal_parity.kicad_pcb"
+
+
+@pytest.fixture
+def mod_fixture(tmp_path: Path) -> Path:
+    """Copy the standalone ``.kicad_mod`` footprint fixture into tmp_path."""
+    shutil.copy(FIXTURES_DIR / "minimal.kicad_mod", tmp_path / "minimal.kicad_mod")
+    return tmp_path / "minimal.kicad_mod"

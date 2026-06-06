@@ -630,6 +630,16 @@ def cmd_pcb_edit_footprint_set_property(args: argparse.Namespace) -> int:
     return _emit_edit(args, res)
 
 
+def cmd_mod_edit_set_property(args: argparse.Namespace) -> int:
+    res = pcb_edit.set_mod_property(
+        args.mod,
+        args.key,
+        args.value,
+        dry_run=args.dry_run,
+    )
+    return _emit_edit(args, res)
+
+
 def cmd_pcb_edit_footprint_move_layer(args: argparse.Namespace) -> int:
     res = pcb_edit.move_footprint_layer(
         args.board,
@@ -941,50 +951,100 @@ def cmd_pcb_sync(args: argparse.Namespace) -> int:
 # --- pcb validate ---
 
 
-def _drc_violation_count(report_path: Path) -> int | None:
-    """Parse a kicad-cli pcb drc text report. Returns None if the report is
-    missing or unparseable."""
+_PARITY_DIFFERS_RE = re.compile(
+    r"Field '(?P<field>[^']*)' differs \(PCB: '(?P<pcb>.*)', Schematic: '(?P<sch>.*)'\)"
+)
+_PARITY_MISSING_RE = re.compile(
+    r"Missing symbol field '(?P<field>[^']*)' in footprint"
+)
+
+
+def _normalize_parity_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one KiCad ``schematic_parity[]`` report entry to the stable
+    shape used everywhere in this tool. Never drops an entry: if the
+    description does not match a known pattern, ``field``/``pcb_value``/
+    ``schematic_value`` stay None and ``kind`` is ``"other"``."""
+    description = entry.get("description", "") or ""
+    items = entry.get("items") or []
+    refdes: str | None = None
+    if items:
+        item_desc = items[0].get("description", "") or ""
+        if item_desc.startswith("Footprint "):
+            refdes = item_desc[len("Footprint "):].strip() or None
+        else:
+            # Non-footprint item descriptions (e.g. net_conflict "Pad 1
+            # [NET1] of R1 on F.Cu") are not a refdes; don't surface the raw
+            # string as one.
+            refdes = None
+
+    field = pcb_value = schematic_value = None
+    kind = "other"
+    m = _PARITY_DIFFERS_RE.search(description)
+    if m:
+        field = m.group("field")
+        pcb_value = m.group("pcb")
+        schematic_value = m.group("sch")
+        kind = "field_mismatch"
+    else:
+        m2 = _PARITY_MISSING_RE.search(description)
+        if m2:
+            field = m2.group("field")
+            kind = "missing_field"
+
+    return {
+        "type": entry.get("type"),
+        "severity": entry.get("severity"),
+        "refdes": refdes,
+        "field": field,
+        "pcb_value": pcb_value,
+        "schematic_value": schematic_value,
+        "kind": kind,
+        "description": description,
+    }
+
+
+def _drc_report_counts(report_path: Path) -> dict[str, Any] | None:
+    """Parse a kicad-cli ``pcb drc --format json`` report. Returns a dict with
+    ``violations`` (int), ``unconnected`` (int) and ``parity`` (list of
+    normalized schematic-parity findings), or None if the report is missing /
+    unparseable."""
     if not report_path.exists():
         return None
     try:
-        text = report_path.read_text()
-    except OSError:
+        report = json.loads(report_path.read_text())
+    except (OSError, ValueError):
         return None
-    # KiCad 10 canonical combined form:
-    #   "Found N violations, M unconnected items"
-    m_combined = re.search(
-        r"Found\s+(\d+)\s+violations?,\s*(\d+)\s+unconnected\s+items?",
-        text,
-    )
-    if m_combined:
-        return int(m_combined.group(1)) + int(m_combined.group(2))
-    # Older split form: "Found N DRC violations" + "Found N unconnected pads/items".
-    found_any = False
-    total = 0
-    m = re.search(r"Found\s+(\d+)\s+DRC\s+violations?", text)
-    if m:
-        found_any = True
-        total += int(m.group(1))
-    m2 = re.search(r"Found\s+(\d+)\s+unconnected", text)
-    if m2:
-        found_any = True
-        total += int(m2.group(1))
-    if found_any:
-        return total
-    # Fallback: treat the report as parseable if it has any "Found" summary line.
-    if "Found" in text:
-        return 0
-    return None
+    if not isinstance(report, dict):
+        return None
+    violations = report.get("violations")
+    unconnected = report.get("unconnected_items")
+    parity_raw = report.get("schematic_parity")
+    if not isinstance(violations, list) or not isinstance(unconnected, list):
+        return None
+    parity = [
+        _normalize_parity_entry(e)
+        for e in (parity_raw or [])
+        if isinstance(e, dict)
+    ]
+    return {
+        "violations": len(violations),
+        "unconnected": len(unconnected),
+        "parity": parity,
+    }
 
 
 def _run_pcb_drc(board: Path, report: Path) -> dict[str, Any]:
-    """Run kicad-cli pcb drc; tolerate process crashes by reporting them
-    explicitly rather than masking as a clean run."""
+    """Run kicad-cli pcb drc with schematic parity + JSON output; tolerate
+    process crashes by reporting them explicitly rather than masking as a
+    clean run."""
     report.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         [
             kicad_cli(), "pcb", "drc",
+            "--schematic-parity",
+            "--severity-all",
             "--exit-code-violations",
+            "--format", "json",
             "--output", str(report),
             str(board),
         ],
@@ -993,12 +1053,13 @@ def _run_pcb_drc(board: Path, report: Path) -> dict[str, Any]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    violations = _drc_violation_count(report)
+    counts = _drc_report_counts(report)
     # Crashed iff killed by a signal, or the report is missing/unparseable.
     # A nonzero returncode alone is expected with --exit-code-violations when
     # violations > 0, so we rely on the parsed count for the clean/violations
     # split rather than the exit code.
-    crashed = proc.returncode < 0 or violations is None
+    violations = counts["violations"] if counts is not None else None
+    crashed = proc.returncode < 0 or counts is None
     status = "crashed" if crashed else ("violations" if violations > 0 else "clean")
     return {
         "returncode": proc.returncode,
@@ -1007,6 +1068,8 @@ def _run_pcb_drc(board: Path, report: Path) -> dict[str, Any]:
         "report": str(report),
         "report_exists": report.exists(),
         "violations": violations,
+        "unconnected_items": counts["unconnected"] if counts is not None else None,
+        "schematic_parity": counts["parity"] if counts is not None else [],
         "status": status,
     }
 
@@ -1083,17 +1146,20 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
             parity = {"clean": False, "error": "schematic netlist export failed"}
         parity_out.write_text(json.dumps(parity, ensure_ascii=False, indent=2))
 
+        schematic_parity = drc.get("schematic_parity") or []
         payload = {
             "mode": "save-baseline",
             "baseline_dir": str(base),
             "drc": drc,
             "netlist": {**nl, "output": str(netlist_out)},
             "parity": parity,
+            "schematic_parity": schematic_parity,
         }
         if args.format == "text":
             print(f"Baseline saved to {base}")
             print(f"  drc:    {drc_report} (status={drc['status']}, violations={drc['violations']})")
             print(f"  parity: {parity_out} (clean={parity.get('clean')})")
+            print(f"  schematic parity: {len(schematic_parity)} finding(s)")
         else:
             print_json(payload)
         return 0
@@ -1116,7 +1182,9 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
             else:
                 parity = {"clean": False, "error": "schematic netlist export failed"}
 
-            base_drc = _drc_violation_count(base / "drc.rpt")
+            base_counts = _drc_report_counts(base / "drc.rpt")
+            base_drc = base_counts["violations"] if base_counts is not None else None
+            base_sch_parity = base_counts["parity"] if base_counts is not None else []
             base_parity_path = base / "parity.json"
             base_parity: dict[str, Any] = {}
             if base_parity_path.exists():
@@ -1125,6 +1193,7 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
                 except Exception:  # noqa: BLE001
                     base_parity = {}
 
+            schematic_parity = drc.get("schematic_parity") or []
             cur_v = drc["violations"] if drc["violations"] is not None else 0
             base_v = base_drc if base_drc is not None else 0
             erc_delta = cur_v - base_v
@@ -1143,6 +1212,15 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
                     f"extra={parity.get('refs_extra_on_board')} "
                     f"mismatch={parity.get('footprint_mismatches')}"
                 )
+            base_p = len(base_sch_parity)
+            cur_p = len(schematic_parity)
+            parity_delta = cur_p - base_p
+            if parity_delta > 0:
+                regression = True
+                reasons.append(
+                    f"schematic parity: +{parity_delta} finding(s) "
+                    f"({base_p} -> {cur_p})"
+                )
 
             payload = {
                 "mode": "baseline-diff",
@@ -1156,6 +1234,8 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
                 },
                 "parity": parity,
                 "baseline_parity": base_parity,
+                "schematic_parity": schematic_parity,
+                "baseline_schematic_parity_count": len(base_sch_parity),
                 "regression": regression,
                 "reasons": reasons,
             }
@@ -1163,6 +1243,10 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
                 print(f"Baseline: {base}")
                 print(f"  DRC: {base_v} -> {cur_v} (delta {erc_delta:+d}) status={drc['status']}")
                 print(f"  Parity clean: {parity.get('clean')}")
+                print(
+                    f"  Schematic parity: {len(base_sch_parity)} -> "
+                    f"{len(schematic_parity)} finding(s)"
+                )
                 if regression:
                     print("REGRESSION:")
                     for r in reasons:
@@ -1183,10 +1267,12 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
     else:
         parity = {"clean": False, "error": "schematic netlist export failed"}
 
+    schematic_parity = drc.get("schematic_parity") or []
     payload = {
         "drc": drc,
         "netlist": {**nl, "output": str(netlist_out)},
         "parity": parity,
+        "schematic_parity": schematic_parity,
     }
     if args.format == "text":
         print(f"DRC: status={drc['status']} violations={drc['violations']} report={drc_report}")
@@ -1197,10 +1283,27 @@ def cmd_pcb_validate(args: argparse.Namespace) -> int:
             print(f"  missing_on_board={parity.get('refs_missing_on_board')}")
             print(f"  extra_on_board={parity.get('refs_extra_on_board')}")
             print(f"  footprint_mismatches={parity.get('footprint_mismatches')}")
+        if schematic_parity:
+            print(f"Schematic parity: {len(schematic_parity)} finding(s)")
+            for f in schematic_parity:
+                bits = [f.get("type") or "?", f.get("refdes") or "?"]
+                if f.get("field") is not None:
+                    bits.append(f"field={f['field']}")
+                if f.get("pcb_value") is not None:
+                    bits.append(f"pcb={f['pcb_value']}")
+                if f.get("schematic_value") is not None:
+                    bits.append(f"sch={f['schematic_value']}")
+                print(f"  - {' '.join(bits)}")
+        else:
+            print("Schematic parity: clean")
     else:
         print_json(payload)
 
-    bad = (drc["status"] != "clean") or (not parity.get("clean"))
+    bad = (
+        (drc["status"] != "clean")
+        or (not parity.get("clean"))
+        or (len(schematic_parity) > 0)
+    )
     return 1 if bad else 0
 
 
@@ -2146,6 +2249,23 @@ def build_parser() -> argparse.ArgumentParser:
                                      help="diff current state against a saved baseline DIR")
     pcb_validate_parser.add_argument("--format", choices=["json", "text"], default="text")
     pcb_validate_parser.set_defaults(func=cmd_pcb_validate)
+
+    # mod domain (.kicad_mod local footprint library files)
+    mod = subcommands.add_parser(
+        "mod", help="local footprint library (.kicad_mod) commands"
+    )
+    mod_commands = mod.add_subparsers(dest="mod_command", required=True)
+    mod_edit = mod_commands.add_parser("edit", help="edit a .kicad_mod footprint")
+    mod_esub = mod_edit.add_subparsers(dest="mod_edit_action", required=True)
+    p = mod_esub.add_parser(
+        "set-property", help="set/add a property in a .kicad_mod footprint"
+    )
+    p.add_argument("mod", type=Path)
+    p.add_argument("key", help="property key (e.g. Manufacturer, MPN, LCSC)")
+    p.add_argument("value", help="new property value")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--format", choices=["json", "text"], default="text")
+    p.set_defaults(func=cmd_mod_edit_set_property)
 
     _attach_subparser_refs(parser)
     return parser

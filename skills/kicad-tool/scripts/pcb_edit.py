@@ -406,11 +406,11 @@ def set_footprint_property(
     """Set a single property's string value inside a footprint block.
 
     ``key`` is matched literally (e.g. ``Value``, ``Description``, ``MPN``,
-    ``LCSC``). The property must already exist on the footprint; if it does
-    not, a ``ValueError`` is raised. Only the quoted value is rewritten — any
+    ``LCSC``). When the property already exists its value atom is rewritten and
     sub-forms (``(at ...)``, ``(layer ...)``, ``(uuid ...)``, ``(effects ...)``)
-    are preserved verbatim. Only the first matching occurrence inside the
-    footprint block is changed.
+    are preserved verbatim. When the property is ABSENT (and not protected) it
+    is ADDED with a fresh hidden BOM-style subform. Only the first matching
+    occurrence inside the footprint block is changed.
     """
     pcb_path = Path(pcb_path)
     if key == "Reference":
@@ -428,16 +428,12 @@ def set_footprint_property(
     if _is_locked(fp_block):
         raise ValueError(f"footprint {ref!r} is locked; refusing to set property")
 
-    prop_pat = re.compile(
-        r'(\(property\s+"' + re.escape(key) + r'"\s+")([^"]*)(")'
-    )
-    m = prop_pat.search(fp_block)
-    if not m:
-        raise ValueError(f"property {key!r} not found on footprint {ref!r}")
-
-    old_val = m.group(2)
-    new_prop_head = m.group(1) + value + m.group(3)
-    new_fp_block = fp_block[: m.start()] + new_prop_head + fp_block[m.end():]
+    new_fp_block, old_val, action = _set_or_add_fp_property(fp_block, key, value)
+    if action == "skipped_absent":
+        raise ValueError(
+            f"property {key!r} not found on footprint {ref!r} and could not be added"
+        )
+    created = action == "added"
     new_text = text[:fp_open_idx] + new_fp_block + text[fp_end_idx:]
 
     changed = _maybe_write(pcb_path, text, new_text, dry_run)
@@ -450,6 +446,57 @@ def set_footprint_property(
             "key": key,
             "old": old_val,
             "new": value,
+            "created": created,
+        },
+    }
+
+
+def set_mod_property(
+    mod_path: str | Path,
+    key: str,
+    value: str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Set/add a property in a standalone ``.kicad_mod`` library footprint.
+
+    A ``.kicad_mod`` file is a single top-level ``(footprint "lib:name" ...)``
+    S-expr (preceded by a version/generator header). The property value is
+    rewritten if present, else the property is ADDED (same insertion shape as
+    board footprints, with indentation adapted to the file). ``Reference`` is
+    protected. Unaffected contents (uuids, formatting) are preserved verbatim.
+    """
+    mod_path = Path(mod_path)
+    if key == "Reference":
+        raise KeyError(
+            "Reference is protected; do not set it on a .kicad_mod footprint"
+        )
+    text = _read(mod_path)
+
+    fp_off = text.find("(footprint")
+    if fp_off < 0:
+        raise ValueError(f"no (footprint ...) block found in {mod_path}")
+    fp_end = _find_block_end(text, fp_off)
+    fp_block = text[fp_off:fp_end]
+
+    new_fp_block, old_val, action = _set_or_add_fp_property(fp_block, key, value)
+    if action == "skipped_absent":
+        raise ValueError(
+            f"property {key!r} not found in {mod_path} and could not be added"
+        )
+    created = action == "added"
+    new_text = text[:fp_off] + new_fp_block + text[fp_end:]
+
+    changed = _maybe_write(mod_path, text, new_text, dry_run)
+    return {
+        "action": "set_mod_property",
+        "changed": changed,
+        "diff": _diff(text, new_text, mod_path),
+        "details": {
+            "key": key,
+            "old": old_val,
+            "new": value,
+            "created": created,
         },
     }
 
@@ -1521,6 +1568,77 @@ def _set_fp_property(
     return fp_block, None, "skipped_absent"
 
 
+def _set_or_add_fp_property(
+    fp_block: str, name: str, new_value: str
+) -> tuple[str, str | None, str]:
+    """Like :func:`_set_fp_property`, but when the property is absent it is
+    ADDED instead of skipped.
+
+    The new ``(property "<name>" "<value>" ...)`` subform is inserted after the
+    last existing ``(property ...)`` subform of the footprint block, mirroring
+    the shape of the hidden BOM properties KiCad emits (an ``(at 0 0 0)``,
+    ``(unlocked yes)``, ``(layer "F.Fab")``, ``(hide yes)``, a fresh
+    ``(uuid ...)`` and an ``(effects ...)``). Indentation is taken from the
+    existing properties in the block so the same logic serves both board
+    footprints (``\\t\\t(property ...)``) and standalone ``.kicad_mod`` files
+    (``\\t(property ...)``).
+
+    Returns ``(new_text, old_value, action)`` where action is one of
+    ``"unchanged"``, ``"rewritten"`` or ``"added"``.
+    """
+    new_text, old_value, action = _set_fp_property(fp_block, name, new_value)
+    if action != "skipped_absent":
+        return new_text, old_value, action
+
+    fp_off = fp_block.find("(footprint")
+    if fp_off < 0:
+        return fp_block, None, "skipped_absent"
+    body_start_inner = _footprint_head_end(fp_block[fp_off:])
+    body_start = fp_off + body_start_inner
+
+    # Find the last top-level (property ...) subform to anchor the insertion;
+    # also capture the indentation that precedes it.
+    last_prop_end: int | None = None
+    last_prop_open: int | None = None
+    for head, oi, ei in _iter_subforms(fp_block, body_start):
+        if head == "property":
+            last_prop_open = oi
+            last_prop_end = ei
+    if last_prop_end is None or last_prop_open is None:
+        # No existing property to anchor against; cannot safely place it.
+        return fp_block, None, "skipped_absent"
+
+    # Indentation = the whitespace run immediately before the anchor property.
+    line_start = fp_block.rfind("\n", 0, last_prop_open) + 1
+    indent = fp_block[line_start:last_prop_open]
+
+    # Include the footprint's Reference so two structurally-identical
+    # footprints (e.g. many identical 0.1uF caps) getting the same field
+    # added don't collide on the same deterministic uuid.
+    ref_m = _re.search(r'\(property\s+"Reference"\s+"([^"]+)"', fp_block)
+    ref = ref_m.group(1) if ref_m else ""
+    uuid_val = _det_uuid(f"{ref}\x00{name}\x00{new_value}\x00{last_prop_open}")
+    name_esc = name.replace("\\", "\\\\").replace('"', '\\"')
+    value_esc = new_value.replace("\\", "\\\\").replace('"', '\\"')
+    new_prop = (
+        f'\n{indent}(property "{name_esc}" "{value_esc}"\n'
+        f'{indent}\t(at 0 0 0)\n'
+        f'{indent}\t(unlocked yes)\n'
+        f'{indent}\t(layer "F.Fab")\n'
+        f'{indent}\t(hide yes)\n'
+        f'{indent}\t(uuid "{uuid_val}")\n'
+        f'{indent}\t(effects\n'
+        f'{indent}\t\t(font\n'
+        f'{indent}\t\t\t(size 1 1)\n'
+        f'{indent}\t\t\t(thickness 0.15)\n'
+        f'{indent}\t\t)\n'
+        f'{indent}\t)\n'
+        f'{indent})'
+    )
+    new_text = fp_block[:last_prop_end] + new_prop + fp_block[last_prop_end:]
+    return new_text, None, "added"
+
+
 _ATTR_SYNC_WHITELIST = frozenset({
     "exclude_from_pos_files",
     "exclude_from_bom",
@@ -2262,6 +2380,7 @@ def sync_from_schematic(
     link_retrofitted: list[dict[str, str]] = []
     units_synced: list[dict[str, str]] = []
     property_changes: list[dict[str, str]] = []
+    property_added: list[dict[str, str]] = []
     attr_changes: list[dict[str, Any]] = []
     attr_warnings: list[dict[str, Any]] = []
 
@@ -2380,6 +2499,29 @@ def sync_from_schematic(
                         "new": desc_val,
                     })
 
+            # Sync custom BOM fields (Manufacturer, MPN, LCSC, ...). ADD the
+            # property when the footprint lacks it so KiCad no longer reports a
+            # missing-field schematic-parity warning.
+            for fname, fval in (comp.get("fields") or {}).items():
+                if not fval:
+                    continue
+                new_fp_block, f_old, f_action = _set_or_add_fp_property(
+                    new_fp_block, fname, fval
+                )
+                if f_action == "rewritten":
+                    property_changes.append({
+                        "ref": ref,
+                        "name": fname,
+                        "old": f_old or "",
+                        "new": fval,
+                    })
+                elif f_action == "added":
+                    property_added.append({
+                        "ref": ref,
+                        "name": fname,
+                        "new": fval,
+                    })
+
             # Sync (attr ...) whitelist flags (項目 D).
             target_excludes = set(comp.get("attr_excludes") or set())
             has_attr_line = bool(
@@ -2440,6 +2582,7 @@ def sync_from_schematic(
     details["link_retrofitted"] = link_retrofitted
     details["units_synced"] = units_synced
     details["property_changes"] = property_changes
+    details["property_added"] = property_added
     details["attr_changes"] = attr_changes
     details["attr_warnings"] = attr_warnings
     details["orphaned_nets"] = orphaned_nets

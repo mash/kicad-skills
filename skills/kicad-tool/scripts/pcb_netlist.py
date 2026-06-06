@@ -36,6 +36,20 @@ _ATTR_EXCLUDE_FLAGS = frozenset({
     "dnp",
 })
 
+# Property names that are NOT harvested into the comp's ``fields`` dict because
+# they are structural or already handled by dedicated footprint slots / sync
+# paths (Datasheet/Description are synced separately; Reference/Value/Footprint
+# map to dedicated slots; Sheetfile/Sheetname are structural).
+_FIELD_EXCLUDE = frozenset({
+    "Sheetfile",
+    "Sheetname",
+    "Datasheet",
+    "Description",
+    "Reference",
+    "Value",
+    "Footprint",
+})
+
 
 def _parse_units_block(units_node: list[Any]) -> list[dict[str, Any]]:
     """Convert netlist ``(units (unit (name "A") (pins (pin (num "1")) ...)))``
@@ -86,6 +100,11 @@ def parse_components(netlist_path: str | Path) -> dict[str, dict[str, Any]]:
         sheetfile = ""
         prop_description = ""
         attr_excludes: set[str] = set()
+        # Custom BOM-ish user fields (Manufacturer, MPN, LCSC, ...). Excludes
+        # structural names, the value-less exclude flags, and the names that map
+        # to dedicated footprint slots / existing sync paths (Datasheet,
+        # Description, Reference, Value, Footprint).
+        fields: dict[str, str] = {}
         for child in comp[1:]:
             if not _is_list_with_head(child, "property"):
                 continue
@@ -99,6 +118,18 @@ def parse_components(netlist_path: str | Path) -> dict[str, dict[str, Any]]:
                 # presence alone implies the flag is set.
                 if _find_child(child, "value") is None:
                     attr_excludes.add(pname)
+            elif (
+                pname
+                and pname not in _FIELD_EXCLUDE
+                and not pname.startswith("ki_")
+            ):
+                # ``ki_*`` are KiCad-internal symbol metadata (ki_keywords,
+                # ki_fp_filters, ki_description, ...); they are not footprint
+                # BOM fields and are excluded from the parity-managed set.
+                if _find_child(child, "value") is not None:
+                    val = _child_value(child, "value") or ""
+                    if pname not in fields:
+                        fields[pname] = val
         # Component instance UUID lives at the comp's top level as
         # (tstamps "<uuid>"). Note: there is also a (tstamps ...) inside
         # sheetpath; we want the one OUTSIDE sheetpath.
@@ -129,6 +160,10 @@ def parse_components(netlist_path: str | Path) -> dict[str, dict[str, Any]]:
             existing["attr_excludes"] |= attr_excludes
             if not existing["description"] and description:
                 existing["description"] = description
+            # Merge custom fields: first non-empty value wins.
+            for fname, fval in fields.items():
+                if fval and not existing["fields"].get(fname):
+                    existing["fields"][fname] = fval
             continue
         out[ref] = {
             "ref": ref,
@@ -142,6 +177,7 @@ def parse_components(netlist_path: str | Path) -> dict[str, dict[str, Any]]:
             "tstamps": comp_tstamps,
             "units": units,
             "attr_excludes": attr_excludes,
+            "fields": fields,
         }
     return out
 
