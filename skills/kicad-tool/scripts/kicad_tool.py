@@ -579,15 +579,27 @@ def cmd_pcb_query_region(args: argparse.Namespace) -> int:
 
 def cmd_pcb_drc(args: argparse.Namespace) -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    command = [kicad_cli(), "pcb", "drc", "--schematic-parity"]
-    command.extend(["--output", str(args.output), str(args.board)])
+    # Resolve against CWD so the printed path is unambiguous: the default output
+    # is CWD-relative, and reading a stale report from a different CWD is a known
+    # footgun. Always surface where the report actually landed.
+    report = args.output.resolve()
+    # Always run schematic parity, and always refill+save zones so the report
+    # reflects the current outline and the saved fill stays in sync (kicad-cli
+    # does not refill on its own). --save-board requires --refill-zones.
+    command = [
+        kicad_cli(), "pcb", "drc",
+        "--schematic-parity", "--refill-zones", "--save-board",
+    ]
+    if args.exit_code_violations:
+        command.append("--exit-code-violations")
+    command.extend(["--output", str(report), str(args.board)])
     result = command_result("pcb drc", command)
     if args.format == "text":
-        print(f"DRC: exit={result['returncode']} report={args.output}")
+        print(f"DRC: exit={result['returncode']} report={report}")
         if result["stderr"]:
             sys.stderr.write(result["stderr"])
     else:
-        print_json({"drc": result, "report": str(args.output)})
+        print_json({"drc": result, "report": str(report)})
     return result["returncode"]
 
 
@@ -1944,8 +1956,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     drc_parser = pcb_commands.add_parser("drc", help="run PCB DRC")
     drc_parser.add_argument("board", type=Path)
-    drc_parser.add_argument("-o", "--output", type=Path, default=Path("tmp/cupwarmer-drc.rpt"))
+    drc_parser.add_argument("-o", "--output", type=Path, default=Path("tmp/pcb-drc.rpt"))
     drc_parser.add_argument("--format", choices=["json", "text"], default="text")
+    drc_parser.add_argument(
+        "--exit-code-violations", action="store_true",
+        help="exit nonzero when violations are found (for CI gating)")
     drc_parser.set_defaults(func=cmd_pcb_drc)
 
     pcb_render_parser = pcb_commands.add_parser(

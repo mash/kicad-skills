@@ -120,7 +120,7 @@ For `.kicad_pcb`:
 
 - Keep stable: `layers`, `setup`, `setup.stackup`, `Edge.Cuts`, title block — unless the task explicitly targets them.
 - High-risk fields: `net`, `footprint`, `segment`, `via`, `zone`.
-- Run `pcb drc` after board edits; schematic/board parity is included by default.
+- Run `pcb drc` after board edits; schematic/board parity is always included, and zones are always refilled + saved (kicad-cli does not refill on its own; stale fill = wrong report). Note it rewrites the `.kicad_pcb`. Read the resolved report path it prints (default is CWD-relative) and check the report's `Created on` line for freshness.
 - Document known KiCad CLI limitations separately from true DRC violations.
 
 Project-specific stackup and domain-separation rules live in the consuming repo's `hardware/pcb/` docs.
